@@ -10,12 +10,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -33,6 +36,9 @@ public class AiRecommendationService {
 
     private static final Logger log = LoggerFactory.getLogger(AiRecommendationService.class);
     private static final int DEFAULT_LIMIT = 3;
+    private static final Duration CACHE_TTL = Duration.ofMinutes(10);
+    private static final long MAX_RETRY_AFTER_SECONDS = 3L;
+    private static final long DEFAULT_RETRY_AFTER_SECONDS = 1L;
     private static final String SYSTEM_PROMPT_TEMPLATE = """
             Bạn là trợ lý gợi ý sách của thư viện đại học LibraHub.
             Nhiệm vụ: dựa vào nhu cầu của bạn đọc ở tin nhắn người dùng, chọn tối đa %d cuốn sách phù hợp nhất.
@@ -48,10 +54,12 @@ public class AiRecommendationService {
 
     private final BookRepository bookRepository;
     private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
     private final String baseUrl;
     private final String apiKey;
     private final String model;
     private final int timeoutSeconds;
+    private final Map<CacheKey, CacheEntry> cache = new ConcurrentHashMap<>();
 
     public AiRecommendationService(
             BookRepository bookRepository,
@@ -66,12 +74,21 @@ public class AiRecommendationService {
         this.apiKey = apiKey == null ? "" : apiKey;
         this.model = model;
         this.timeoutSeconds = Math.max(1, timeoutSeconds);
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(this.timeoutSeconds))
+                .build();
     }
 
     @Transactional(readOnly = true)
     public RecommendationResponse recommend(RecommendationRequest req) {
         String trimmedQuery = req.query().trim();
         int limit = req.limit() == null ? DEFAULT_LIMIT : req.limit();
+
+        CacheKey cacheKey = new CacheKey(trimmedQuery.toLowerCase(Locale.ROOT), limit);
+        CacheEntry cached = cache.get(cacheKey);
+        if (cached != null && cached.expiresAt().isAfter(Instant.now())) {
+            return new RecommendationResponse(trimmedQuery, cached.items(), model);
+        }
 
         List<Book> availableBooks = bookRepository.findByAvailableCopiesGreaterThanOrderByIdAsc(0);
         Map<Long, Book> bookById = availableBooks.stream()
@@ -81,7 +98,12 @@ public class AiRecommendationService {
         JsonNode parsedRoot = callAndParseWithSingleRetry(systemPrompt, trimmedQuery);
         List<RecommendedBookItem> items = sanitizeRecommendations(parsedRoot, bookById, limit);
 
+        cache.put(cacheKey, new CacheEntry(List.copyOf(items), Instant.now().plus(CACHE_TTL)));
         return new RecommendationResponse(trimmedQuery, items, model);
+    }
+
+    public void clearCache() {
+        cache.clear();
     }
 
     private JsonNode callAndParseWithSingleRetry(String systemPrompt, String userPrompt) {
@@ -107,9 +129,6 @@ public class AiRecommendationService {
                             Map.of("role", "user", "content", userPrompt)));
             String requestJson = objectMapper.writeValueAsString(body);
 
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(timeoutSeconds))
-                    .build();
             HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
                     .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Authorization", "Bearer " + apiKey)
@@ -117,7 +136,16 @@ public class AiRecommendationService {
                     .POST(HttpRequest.BodyPublishers.ofString(requestJson, StandardCharsets.UTF_8))
                     .build();
 
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() == 429) {
+                long waitSeconds = resolveRetryAfterSeconds(response);
+                log.warn("LLM trả mã 429, chờ {} giây rồi thử lại", waitSeconds);
+                if (waitSeconds > 0) {
+                    Thread.sleep(waitSeconds * 1000L);
+                }
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            }
+
             if (response.statusCode() != 200) {
                 log.warn("LLM trả mã HTTP {}", response.statusCode());
                 throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE", "Dịch vụ AI tạm thời không phản hồi");
@@ -134,6 +162,20 @@ public class AiRecommendationService {
             log.warn("Lỗi kết nối hoặc đọc phản hồi từ LLM: {}", ex.getClass().getSimpleName());
             throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE", "Dịch vụ AI tạm thời không phản hồi");
         }
+    }
+
+    private long resolveRetryAfterSeconds(HttpResponse<?> response) {
+        return response.headers().firstValue("Retry-After")
+                .map(String::trim)
+                .map(val -> {
+                    try {
+                        long parsed = Long.parseLong(val);
+                        return Math.max(0L, Math.min(MAX_RETRY_AFTER_SECONDS, parsed));
+                    } catch (NumberFormatException ignored) {
+                        return DEFAULT_RETRY_AFTER_SECONDS;
+                    }
+                })
+                .orElse(DEFAULT_RETRY_AFTER_SECONDS);
     }
 
     private JsonNode tryParseRecommendationsJson(String rawContent) {
@@ -237,5 +279,11 @@ public class AiRecommendationService {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
         return trimmed;
+    }
+
+    private record CacheKey(String normalizedQuery, int limit) {
+    }
+
+    private record CacheEntry(List<RecommendedBookItem> items, Instant expiresAt) {
     }
 }
