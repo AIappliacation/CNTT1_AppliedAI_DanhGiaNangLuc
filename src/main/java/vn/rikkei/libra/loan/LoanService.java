@@ -51,4 +51,22 @@ public class LoanService {
         book.setAvailableCopies(book.getAvailableCopies() + 1);
         return LoanResponse.from(loan);
     }
+
+    public LoanResponse renew(Long loanId) {
+        Loan loan = loanRepository.findById(loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy lượt mượn id=" + loanId));
+        if (loan.getReturnedAt() != null) {
+            throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_RETURNED", "Lượt mượn này đã trả sách");
+        }
+        if (loan.getDueDate().isBefore(LocalDate.now())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "OVERDUE", "Lượt mượn đã quá hạn, không thể gia hạn");
+        }
+        int count = loan.getRenewCount() == null ? 0 : loan.getRenewCount();
+        if (count >= 2) {
+            throw new BusinessException(HttpStatus.CONFLICT, "RENEW_LIMIT", "Đã đạt giới hạn 2 lần gia hạn");
+        }
+        loan.setDueDate(loan.getDueDate().plusDays(7));
+        loan.setRenewCount(count + 1);
+        return LoanResponse.from(loan);
+    }
 }
